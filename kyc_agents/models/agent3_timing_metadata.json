@@ -1,0 +1,96 @@
+{
+  "agent_name": "Agent3_Timing",
+  "feature_columns": [
+    "interval_mean",
+    "interval_std",
+    "interval_median",
+    "interval_p95",
+    "interval_cv",
+    "intervals_above_50ms",
+    "intervals_above_100ms",
+    "intervals_below_15ms",
+    "brightness_mean",
+    "brightness_std",
+    "sharpness_mean",
+    "sharpness_std",
+    "frame_diff_mean",
+    "frame_diff_std"
+  ],
+  "label_mapping": {
+    "0": "REAL (physical camera)",
+    "1": "FAKE (virtual camera)"
+  },
+  "decision_threshold": 0.5,
+  "n_training_videos": 45,
+  "n_real": 17,
+  "n_fake": 28,
+  "n_groups": 17,
+  "sklearn_version": "1.6.1",
+  "cv_estimate_StratifiedGroupKFold5": {
+    "accuracy": 0.9555555555555556,
+    "balanced_accuracy": 0.9411764705882353,
+    "precision": 0.9333333333333333,
+    "recall": 1.0,
+    "f1": 0.9655172413793104,
+    "note": "Cross-validated on the same videos used to choose the model; no held-out test set."
+  },
+  "training_feature_ranges": {
+    "interval_mean": [
+      18.7317311827957,
+      133.45373793103448
+    ],
+    "interval_std": [
+      1.4746844552222704,
+      45.22540769511329
+    ],
+    "interval_median": [
+      16.8675,
+      128.5885
+    ],
+    "interval_p95": [
+      27.038,
+      210.0459
+    ],
+    "interval_cv": [
+      0.0443139327972058,
+      0.6761921829554781
+    ],
+    "intervals_above_50ms": [
+      0.0,
+      1.0
+    ],
+    "intervals_above_100ms": [
+      0.0,
+      1.0
+    ],
+    "intervals_below_15ms": [
+      0.0,
+      0.099767981438515
+    ],
+    "brightness_mean": [
+      28.350026255122952,
+      169.72690975322422
+    ],
+    "brightness_std": [
+      0.9238729467252652,
+      52.38004100522638
+    ],
+    "sharpness_mean": [
+      4.2234483672955445,
+      202.39110372477776
+    ],
+    "sharpness_std": [
+      0.645046150727165,
+      53.4519724976239
+    ],
+    "frame_diff_mean": [
+      0.5210340711805557,
+      11.216102341615438
+    ],
+    "frame_diff_std": [
+      0.922496636569258,
+      20.93076126116442
+    ]
+  },
+  "scope_caveat": "Capture-pipeline check (virtual vs physical camera in this recording setup); not face-manipulation detection."
+}

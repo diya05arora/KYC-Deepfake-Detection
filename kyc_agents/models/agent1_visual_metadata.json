@@ -1,0 +1,15 @@
+{
+  "agent_name": "Agent1_Visual_CustomViTv2",
+  "checkpoint": "agent1_custom_vit_v2_best.pt",
+  "aggregation": "mean_logit",
+  "threshold": 0.37999999999999984,
+  "threshold_selected_on": "validation balanced accuracy; F1 tie-break",
+  "val_video_auc": 0.9990666666666667,
+  "test_video_metrics": {
+    "n_videos": 300,
+    "accuracy": 0.99,
+    "balanced_accuracy": 0.99,
+    "f1": 0.9900990099009901,
+    "auc": 0.9994666666666666
+  }
+}
