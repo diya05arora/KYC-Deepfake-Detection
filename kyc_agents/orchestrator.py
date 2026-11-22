@@ -1,21 +1,38 @@
 """
-Orchestrator: runs the three agents and fuses their outputs into one KYC decision.
+Orchestrator: runs the three agents and fuses their outputs into ONE binary KYC decision.
 
-Design (see conversation):
-  * Face-manipulation evidence  = visual agent + rPPG agent (both trained on FF++), weighted average
-                                  of fake_prob over the agents that returned status == "ok".
-  * Capture-pipeline evidence   = timing agent (virtual-camera check, different data/threat).
-                                  It can only RAISE risk, never clear a video.
-  * Skipped / errored agents are excluded and the weights re-normalised; the report says so.
+Output verdict is always "REAL" or "FAKE" (no REVIEW / INCONCLUSIVE), plus a separate flag
+`virtually_injected` (True / False / None when no timing log was available).
 
-Verdicts: "REAL" (pass), "REVIEW" (manual check / retry), "FAKE" (reject), "INCONCLUSIVE".
-Nothing here is calibrated on a joint dataset: the weights and thresholds in OrchestratorConfig
-are starting points and should be tuned once all agents can be run on shared evaluation videos.
+Fusion (all in `fuse`, which is pure and needs no models)
+---------------------------------------------------------
+  1. Threshold anchoring. Each agent was tuned at its own operating point (visual 0.38,
+     rPPG 0.295, capture-integrity 0.50), so raw probabilities are not comparable. Every score is
+     mapped piecewise-linearly so the agent's OWN threshold becomes 0.5
+     (0 -> 0, threshold -> 0.5, 1 -> 1). 0.5 now means "exactly at this agent's decision boundary".
+  2. Weighted vote. Every agent gets a weight = its share of the decision:
+         final_score = sum(w_i * anchored_i) / sum(w_i)      over agents that produced a result
+     Skipped / errored agents (no face, no timing CSV, ...) are left out and the remaining weights
+     are re-normalised, so their share is redistributed, never counted as evidence either way.
+     final_score >= fake_threshold (0.5)  ->  FAKE, otherwise REAL.
+  3. Injection override. A virtual camera is a failed capture even if the face is genuine, and a
+     weighted average would let two "real face" agents outvote it. So a very confident timing
+     score (raw >= timing_override_threshold, default 0.90) on a timing log that looks like the
+     training data forces FAKE. Set it to None to disable and rely on the weighted vote alone.
+  4. No usable agent at all -> `no_evidence_verdict` (default "FAKE": fail closed).
+
+Default weights are starting points based on each agent's reliability, not fitted on a joint
+dataset: visual (FF++ test acc 99%), capture-integrity (95.5% CV, but only 45 training videos),
+rPPG (93.6%, and it often cannot extract a signal from fakes). Tune them on a VALIDATION set with
+`evaluate_orchestrator.py --tune-weights`, then evaluate on a separate test set.
 """
 from __future__ import annotations
+
+import contextlib
+import json
+import os
 import subprocess
 import sys
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,17 +41,44 @@ try:
 except ImportError:
     from base import usable
 
+HERE = Path(__file__).resolve().parent
+AGENTS = ("visual", "rppg", "capture_integrity")
+FACE_AGENTS = ("visual", "rppg")
+CAPTURE_AGENT = "capture_integrity"
+
 
 @dataclass
 class OrchestratorConfig:
-    # Relative trust in the face agents (renormalised over agents that are usable).
-    face_weights: dict = field(default_factory=lambda: {"visual": 0.6, "rppg": 0.4})
-    face_fake_threshold: float = 0.50      # fused face score >= this  -> FAKE
-    face_review_threshold: float = 0.30    # fused face score >= this  -> REVIEW
-    strong_agent_threshold: float = 0.90   # any single face agent this sure -> at least REVIEW
-    disagreement_gap: float = 0.50         # |visual - rppg| above this -> REVIEW
-    timing_flag_threshold: float = 0.50    # timing fake_prob >= this -> capture risk flagged
-    timing_strong_threshold: float = 0.90  # ... this high -> reported as strong capture risk
+    # Share of the final decision each agent controls (re-normalised over agents that ran).
+    weights: dict = field(default_factory=lambda: {
+        "visual": 0.45, "rppg": 0.25, "capture_integrity": 0.30})
+    # Each agent's own tuned operating point (used only if the agent did not report it).
+    agent_thresholds: dict = field(default_factory=lambda: {
+        "visual": 0.38, "rppg": 0.295, "capture_integrity": 0.50})
+    fake_threshold: float = 0.50            # final weighted (anchored) score >= this -> FAKE
+    timing_flag_threshold: float = 0.50     # timing prob >= this -> virtually_injected = True
+    timing_strong_threshold: float = 0.90   # ... this high -> capture_risk "HIGH"
+    timing_override_threshold: float | None = 0.90   # raw timing prob >= this forces FAKE
+    timing_max_ood_features: int = 3        # more out-of-training-range timing features than this
+                                            # -> timing log unreliable, override not applied
+    no_evidence_verdict: str = "FAKE"       # when no agent produced a usable score
+
+
+def anchor(p: float, threshold: float) -> float:
+    """Map raw probability p so that the agent's own decision threshold becomes 0.5."""
+    t = min(max(float(threshold), 1e-6), 1 - 1e-6)
+    p = min(max(float(p), 0.0), 1.0)
+    return p / (2 * t) if p < t else 0.5 + (p - t) / (2 * (1 - t))
+
+
+def _agent_threshold(name: str, result: dict, cfg: OrchestratorConfig) -> float:
+    t = (result.get("evidence") or {}).get("decision_threshold")
+    return float(t) if isinstance(t, (int, float)) and 0 < t < 1 else cfg.agent_thresholds[name]
+
+
+def _not_used_reason(name: str, r: dict) -> str:
+    return (f"{name} agent not used ({r.get('status', 'missing')}"
+            f"{': ' + str(r['error']) if r.get('error') else ''}).")
 
 
 def fuse(results: dict, cfg: OrchestratorConfig | None = None) -> dict:
@@ -42,230 +86,225 @@ def fuse(results: dict, cfg: OrchestratorConfig | None = None) -> dict:
     cfg = cfg or OrchestratorConfig()
     reasons: list[str] = []
 
-    # ---- face evidence ------------------------------------------------------------
-    face = {n: r for n, r in results.items() if n in cfg.face_weights and usable(r)}
-    for n in cfg.face_weights:
-        if n not in face:
-            r = results.get(n, {})
-            reasons.append(f"{n} agent not used ({r.get('status', 'missing')}"
-                           f"{': ' + r['error'] if r.get('error') else ''}).")
+    # ---- 1. anchored scores of the agents that produced a usable result ---------------
+    used = {n: r for n, r in results.items()
+            if n in cfg.weights and cfg.weights[n] > 0 and usable(r)}
+    for n in cfg.weights:
+        if n not in used:
+            reasons.append(_not_used_reason(n, results.get(n, {})))
+    anchored = {n: anchor(r["fake_prob"], _agent_threshold(n, r, cfg)) for n, r in used.items()}
 
-    face_score = None
-    if face:
-        total_w = sum(cfg.face_weights[n] for n in face)
-        face_score = sum(cfg.face_weights[n] * face[n]["fake_prob"] for n in face) / total_w
-        if len(face) == 1:
-            reasons.append(f"Only the {next(iter(face))} agent was available for face evidence.")
+    # ---- 2. weighted vote ------------------------------------------------------------
+    total_w = sum(cfg.weights[n] for n in anchored)
+    shares = {n: cfg.weights[n] / total_w for n in anchored} if total_w else {}
+    contributions = {n: shares[n] * anchored[n] for n in anchored}   # points toward the final score
+    final_score = sum(contributions.values()) if anchored else None
 
-    # ---- face verdict -------------------------------------------------------------
-    if face_score is None:
-        verdict = "INCONCLUSIVE"
-        reasons.append("No face-based agent produced a usable score.")
-    elif face_score >= cfg.face_fake_threshold:
-        verdict = "FAKE"
-        reasons.append(f"Fused face score {face_score:.2f} >= {cfg.face_fake_threshold}.")
-    elif face_score >= cfg.face_review_threshold:
-        verdict = "REVIEW"
-        reasons.append(f"Fused face score {face_score:.2f} is in the review band "
-                       f"[{cfg.face_review_threshold}, {cfg.face_fake_threshold}).")
+    face_w = sum(cfg.weights[n] for n in anchored if n in FACE_AGENTS)
+    face_score = (sum(cfg.weights[n] * anchored[n] for n in anchored if n in FACE_AGENTS) / face_w
+                  if face_w else None)
+
+    if final_score is None:
+        verdict = cfg.no_evidence_verdict
+        reasons.append(f"No agent produced a usable score; defaulting to {verdict}.")
     else:
-        verdict = "REAL"
-        reasons.append(f"Fused face score {face_score:.2f} < {cfg.face_review_threshold}.")
+        verdict = "FAKE" if final_score >= cfg.fake_threshold else "REAL"
+        parts = ", ".join(f"{n} {anchored[n]:.2f}x{shares[n]:.2f}" for n in anchored)
+        reasons.append(f"Weighted score {final_score:.3f} ({parts}) "
+                       f"{'>=' if verdict == 'FAKE' else '<'} {cfg.fake_threshold} -> {verdict}.")
 
-    # A single very confident agent cannot be outvoted into a clean pass.
-    if verdict == "REAL":
-        strong = [n for n, r in face.items() if r["fake_prob"] >= cfg.strong_agent_threshold]
-        if strong:
-            verdict = "REVIEW"
-            reasons.append(f"{', '.join(strong)} agent(s) strongly indicate fake "
-                           f"(>= {cfg.strong_agent_threshold}) despite a low fused score.")
-    # Strong disagreement between the two face agents: never auto-pass or auto-reject.
-    if verdict in ("REAL", "FAKE") and len(face) == 2:
-        probs = [r["fake_prob"] for r in face.values()]
-        if abs(probs[0] - probs[1]) > cfg.disagreement_gap:
-            verdict = "REVIEW"
-            reasons.append("Visual and rPPG agents disagree strongly; sent to review.")
-
-    # ---- capture-pipeline gate (timing) -------------------------------------------
-    timing = results.get("capture_integrity", {})
-    capture_risk = None
+    # ---- virtual-injection flag + override ---------------------------------------------
+    timing = results.get(CAPTURE_AGENT, {})
+    virtually_injected = capture_risk = timing_prob = None
     if usable(timing):
-        p = timing["fake_prob"]
-        if p >= cfg.timing_strong_threshold:
-            capture_risk = "HIGH"
-        elif p >= cfg.timing_flag_threshold:
-            capture_risk = "ELEVATED"
-        else:
-            capture_risk = "LOW"
-        if capture_risk != "LOW":
-            reasons.append(f"Capture-timing agent flags a possible virtual/injected camera "
-                           f"(score {p:.2f}).")
-            if verdict in ("REAL", "INCONCLUSIVE"):
-                verdict = "REVIEW"
-                reasons.append("Capture risk prevents an automatic pass.")
-        else:
-            reasons.append("Capture timing looks like a physical camera "
-                           "(this does not clear the face evidence).")
-    else:
-        reasons.append(f"Capture-timing check not performed "
-                       f"({timing.get('status', 'missing')}"
-                       f"{': ' + timing['error'] if timing.get('error') else ''}).")
+        timing_prob = p = timing["fake_prob"]
+        ood = (timing.get("evidence") or {}).get("features_outside_training_range") or []
+        reliable = len(ood) <= cfg.timing_max_ood_features
+        capture_risk = ("HIGH" if p >= cfg.timing_strong_threshold
+                        else "ELEVATED" if p >= cfg.timing_flag_threshold else "LOW")
+        virtually_injected = capture_risk != "LOW"
+        if virtually_injected:
+            reasons.append(f"Capture-timing agent indicates a virtual/injected camera "
+                           f"(score {p:.2f}, risk {capture_risk}).")
+        if (verdict == "REAL" and cfg.timing_override_threshold is not None
+                and p >= cfg.timing_override_threshold):
+            if reliable:
+                verdict = "FAKE"
+                reasons.append(f"Injection override: timing score {p:.2f} >= "
+                               f"{cfg.timing_override_threshold} rejects despite the face evidence.")
+            else:
+                reasons.append(f"Injection override skipped: {len(ood)} timing features are "
+                               f"outside the training range (unreliable log).")
+    capture_verified = virtually_injected is not None
+    if not capture_verified:
+        reasons.append("Capture could not be verified (no usable timing result).")
 
     return {
-        "verdict": verdict,
-        "face_score": face_score,
-        "capture_risk": capture_risk,
-        "agents_used": sorted(set(face) | ({"capture_integrity"} if usable(timing) else set())),
+        "verdict": verdict,                        # "REAL" or "FAKE" only
+        "is_fake": verdict == "FAKE",
+        "virtually_injected": virtually_injected,  # True / False / None (not assessed)
+        "capture_verified": capture_verified,
+        "capture_risk": capture_risk,              # HIGH / ELEVATED / LOW / None
+        "timing_score": timing_prob,
+        "final_score": final_score,                # weighted, anchored; 0.5 == decision boundary
+        "face_score": face_score,                  # visual+rPPG only (informational)
+        "anchored_scores": anchored,
+        "weight_shares": shares,                   # each agent's effective share of the decision
+        "contributions": contributions,            # each agent's points in final_score
+        "agents_used": sorted(anchored),
         "reasons": reasons,
         "agent_results": results,
         "config": cfg.__dict__,
     }
 
 
-class Orchestrator:
-    """Runs agents in their own isolated Python environments."""
+# ======================================================================================
+# Runner
+# ======================================================================================
+def _interpreter(env_dir: str) -> Path:
+    root = HERE.parent / env_dir
+    for rel in ("Scripts/python.exe", "bin/python"):
+        if (root / rel).is_file():
+            return root / rel
+    return root / "Scripts" / "python.exe"   # reported in the error message if missing
 
-    def __init__(
-        self,
-        models_dir=None,
-        config=None,
-        enabled=("visual", "rppg", "capture_integrity")
-    ):
+
+@contextlib.contextmanager
+def _in_dir(path):
+    old = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(old)
+
+
+class Orchestrator:
+    """Runs the agents and fuses them.
+
+    mode="subprocess": each agent runs in its own virtualenv (see README) via agent_worker.py.
+    mode="inprocess" : agents are loaded once in this interpreter (fast for batch evaluation; needs
+                       all agent dependencies installed in one environment).
+    mode="auto"      : subprocess if all three agent interpreters exist, else inprocess.
+    Interpreters can be overridden with KYC_PYTHON_VISUAL / _RPPG / _CAPTURE_INTEGRITY.
+    """
+
+    def __init__(self, models_dir=None, config=None,
+                 enabled=("visual", "rppg", "capture_integrity"), mode="auto"):
         self.config = config or OrchestratorConfig()
         self.enabled = tuple(enabled)
-
+        self.models_dir = models_dir
         self.agent_pythons = {
-            "visual": Path(__file__).resolve().parent.parent
-                      / "visual_env" / "Scripts" / "python.exe",
-
-            "rppg": Path(__file__).resolve().parent.parent
-                    / "rppg_env313" / "Scripts" / "python.exe",
-
-            "capture_integrity": Path(__file__).resolve().parent.parent
-                      / "agent3_env" / "Scripts" / "python.exe",
+            "visual": Path(os.environ.get("KYC_PYTHON_VISUAL", _interpreter("visual_env"))),
+            "rppg": Path(os.environ.get("KYC_PYTHON_RPPG", _interpreter("rppg_env313"))),
+            "capture_integrity": Path(os.environ.get("KYC_PYTHON_CAPTURE_INTEGRITY",
+                                                     _interpreter("agent3_env"))),
         }
-
-        self.worker_path = Path(__file__).resolve().parent / "agent_worker.py"
+        if mode == "auto":
+            mode = ("subprocess" if all(self.agent_pythons[n].is_file() for n in self.enabled)
+                    else "inprocess")
+        if mode not in ("subprocess", "inprocess"):
+            raise ValueError(f"Unknown mode: {mode}")
+        self.mode = mode
+        self.worker_path = HERE / "agent_worker.py"
         self.load_errors = {}
+        self._agents = {}
+        self._loaded = False
 
+    # ---- loading ---------------------------------------------------------------------
     def load(self):
-        """Check that the required interpreters and worker exist."""
-
-        for name in self.enabled:
-            python = self.agent_pythons.get(name)
-
-            if python is None:
-                self.load_errors[name] = "Unknown agent"
-            elif not python.is_file():
-                self.load_errors[name] = (
-                    f"Python environment not found: {python}"
-                )
-
-        if not self.worker_path.is_file():
-            raise FileNotFoundError(
-                f"Worker script not found: {self.worker_path}"
-            )
-
+        if self._loaded:
+            return self
+        self._loaded = True
+        if self.mode == "subprocess":
+            for name in self.enabled:
+                python = self.agent_pythons.get(name)
+                if python is None:
+                    self.load_errors[name] = "Unknown agent"
+                elif not python.is_file():
+                    self.load_errors[name] = f"Python environment not found: {python}"
+            if not self.worker_path.is_file():
+                raise FileNotFoundError(f"Worker script not found: {self.worker_path}")
+        else:
+            for name in self.enabled:
+                try:
+                    self._agents[name] = self._load_inprocess(name)
+                except Exception as exc:
+                    self.load_errors[name] = f"{type(exc).__name__}: {str(exc)[:500]}"
         return self
 
+    def _load_inprocess(self, name):
+        # visual.py rebuilds its .pt checkpoint from a cwd-relative folder at import time, and
+        # the agents resolve their model files from their own directory, so import from HERE.
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        kw = {"models_dir": self.models_dir} if self.models_dir else {}
+        with _in_dir(HERE):
+            if name == "visual":
+                from visual import VisualAgent as cls
+            elif name == "rppg":
+                from rppg import RPPGAgent as cls
+            elif name == "capture_integrity":
+                from capture_integrity import TimingAgent as cls
+            else:
+                raise ValueError(f"Unknown agent: {name}")
+            return cls(**kw).load()
+
+    # ---- running a single agent --------------------------------------------------------
     def _run_agent(self, name, video_path, video_id, metadata_csv=None):
-        python = self.agent_pythons[name]
+        if self.mode == "inprocess":
+            ctx = {"metadata_csv": metadata_csv} if name == "capture_integrity" else {}
+            return self._agents[name].analyze(video_path, video_id=video_id, **ctx)
 
-        command = [
-            str(python),
-            str(self.worker_path),
-            name,
-            str(video_path),
-            str(metadata_csv or ""),
-            str(video_id or "")
-        ]
-
-        completed = subprocess.run(
-            command,
-            cwd=str(self.worker_path.parent),
-            capture_output=True,
-            text=True,
-            timeout=900
-        )
-
-        # Find the structured result, ignoring other stdout messages.
+        command = [str(self.agent_pythons[name]), str(self.worker_path), name,
+                   str(video_path), str(metadata_csv or ""), str(video_id or "")]
+        completed = subprocess.run(command, cwd=str(self.worker_path.parent),
+                                   capture_output=True, text=True, timeout=900)
         for line in reversed(completed.stdout.splitlines()):
             if line.startswith("__AGENT_RESULT__"):
-                return json.loads(
-                    line[len("__AGENT_RESULT__"):]
-                )
-
+                return json.loads(line[len("__AGENT_RESULT__"):])
             if line.startswith("__AGENT_ERROR__"):
-                error_data = json.loads(
-                    line[len("__AGENT_ERROR__"):]
-                )
-                raise RuntimeError(
-                    error_data.get("traceback", error_data["error"])
-                )
-
+                err = json.loads(line[len("__AGENT_ERROR__"):])
+                raise RuntimeError(err.get("traceback", err["error"]))
         if completed.returncode != 0:
-            raise RuntimeError(
-                completed.stderr[-3000:] or
-                completed.stdout[-3000:] or
-                f"Agent exited with code {completed.returncode}"
-            )
+            raise RuntimeError(completed.stderr[-3000:] or completed.stdout[-3000:]
+                               or f"Agent exited with code {completed.returncode}")
+        raise RuntimeError("Agent did not return a valid JSON result.\n" + completed.stdout[-3000:])
 
-        raise RuntimeError(
-            "Agent did not return a valid JSON result.\n"
-            + completed.stdout[-3000:]
-        )
+    @staticmethod
+    def _error_result(name, vid, message):
+        return {"agent": name, "video_id": vid, "fake_prob": None, "confidence": None,
+                "status": "error", "evidence": {}, "error": message}
 
-    def analyze(self, video_path, metadata_csv=None, video_id=None):
-        if not self.load_errors:
-            self.load()
-
+    def run_agents(self, video_path, metadata_csv=None, video_id=None) -> dict:
+        """Run every enabled agent; returns {agent_name: result}. Never raises."""
+        self.load()
         vid = video_id or Path(str(video_path)).stem
         results = {}
-
         for name in self.enabled:
             if name in self.load_errors:
-                results[name] = {
-                    "agent": name,
-                    "video_id": vid,
-                    "fake_prob": None,
-                    "confidence": None,
-                    "status": "error",
-                    "evidence": {},
-                    "error": self.load_errors[name]
-                }
+                results[name] = self._error_result(name, vid, self.load_errors[name])
                 continue
-
             try:
-                results[name] = self._run_agent(
-                    name,
-                    video_path,
-                    vid,
-                    metadata_csv
-                )
-
+                results[name] = self._run_agent(name, video_path, vid, metadata_csv)
             except Exception as exc:
-                results[name] = {
-                    "agent": name,
-                    "video_id": vid,
-                    "fake_prob": None,
-                    "confidence": None,
-                    "status": "error",
-                    "evidence": {},
-                    "error": f"{type(exc).__name__}: {str(exc)[:1000]}"
-                }
+                results[name] = self._error_result(name, vid,
+                                                   f"{type(exc).__name__}: {str(exc)[:1000]}")
+        return results
 
-        report = fuse(results, self.config)
+    def analyze(self, video_path, metadata_csv=None, video_id=None):
+        vid = video_id or Path(str(video_path)).stem
+        report = fuse(self.run_agents(video_path, metadata_csv, vid), self.config)
         report["video_id"] = vid
-
         return report
-
 
 
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("video")
-    ap.add_argument("--csv", default=None, help="timing metadata CSV for the timing agent")
+    ap.add_argument("--csv", default=None, help="timing metadata CSV for the capture-integrity agent")
+    ap.add_argument("--mode", default="auto", choices=["auto", "subprocess", "inprocess"])
     args = ap.parse_args()
-    report = Orchestrator().load().analyze(args.video, metadata_csv=args.csv)
+    report = Orchestrator(mode=args.mode).load().analyze(args.video, metadata_csv=args.csv)
     print(json.dumps(report, indent=2, default=str))
